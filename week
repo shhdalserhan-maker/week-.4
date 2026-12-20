@@ -1,0 +1,209 @@
+pip install streamlit folium streamlit-folium pandas shapely
+import streamlit as st
+import pandas as pd
+import folium
+from streamlit_folium import st_folium
+from shapely import wkt
+import os
+
+# إعداد الصفحة
+st.set_page_config(
+    page_title="NYC Road Closures Prediction Dashboard",
+    page_icon="🚦",
+    layout="wide"
+)
+
+# ---------------------------------------------------------
+# 1. دالة قراءة البيانات (مع بيانات تجريبية احتياطية للاختبار)
+# ---------------------------------------------------------
+@st.cache_data
+def load_data():
+    file_path = "final_nyc_road_closures_predictions.csv"
+    if os.path.exists(file_path):
+        df = pd.read_csv(file_path)
+    else:
+        st.info("ℹ️ لم يتم العثور على ملف البيانات الحقيقي — يتم عرض بيانات تجريبية (Mock Data) للاختبار.")
+        data = {
+            "street_name": [
+                "Broadway", "FDR Drive", "Queens Blvd",
+                "Atlantic Ave", "Grand Concourse", "Hylan Blvd",
+                "5th Ave", "Canal St"
+            ],
+            "borough": [
+                "Manhattan", "Manhattan", "Queens",
+                "Brooklyn", "Bronx", "Staten Island",
+                "Manhattan", "Manhattan"
+            ],
+            "status": [
+                "CLOSED", "CLOSED", "CAUTION",
+                "CLOSED", "CAUTION", "CAUTION",
+                "CAUTION", "CLOSED"
+            ],
+            "reason": [
+                "Flood", "Flood", "Snow/Ice",
+                "Flood", "Snow/Ice", "Snow/Ice",
+                "Snow/Ice", "Flood"
+            ],
+            "forecast_hours": [6, 12, 18, 24, 30, 36, 42, 10],
+            "the_geom": [
+                "POINT (-73.9855 40.7580)",
+                "POINT (-73.9720 40.7614)",
+                "POINT (-73.8448 40.7282)",
+                "POINT (-73.9772 40.6840)",
+                "POINT (-73.9165 40.8270)",
+                "POINT (-74.1220 40.5795)",
+                "POINT (-73.9654 40.7829)",
+                "POINT (-74.0005 40.7195)"
+            ]
+        }
+        df = pd.DataFrame(data)
+    return df
+
+# دالة استخراج الإحداثيات من عمود the_geom (يدعم POINT و LINESTRING)
+def parse_geom(geom_str):
+    try:
+        geom = wkt.loads(str(geom_str))
+        if geom.geom_type == "Point":
+            return "Point", (geom.y, geom.x)
+        elif geom.geom_type == "LineString":
+            return "LineString", [(lat, lon) for lon, lat in geom.coords]
+        elif geom.geom_type == "MultiLineString":
+            coords = []
+            for line in geom.geoms:
+                coords.extend([(lat, lon) for lon, lat in line.coords])
+            return "LineString", coords
+    except Exception:
+        return None, None
+    return None, None
+
+df = load_data()
+
+# ---------------------------------------------------------
+# 2. الفلاتر الجانبية (Sidebar Filters)
+# ---------------------------------------------------------
+st.sidebar.header("🔍 خيارات التصفية (Filters)")
+
+# فلتر المنطقة (Borough)
+
+
+borough_options = ["Manhattan", "Brooklyn", "Queens", "Bronx", "Staten Island"]
+available_boroughs = [b for b in borough_options if "borough" in df.columns and b in df["borough"].unique()]
+selected_boroughs = st.sidebar.multiselect(
+    "المنطقة في نيويورك (Borough):",
+    options=borough_options,
+    default=borough_options
+)
+
+# فلتر حالة الطريق (Status)
+status_options = ["CLOSED", "CAUTION"]
+selected_status = st.sidebar.multiselect(
+    "حالة الطريق (Status):",
+    options=status_options,
+    default=status_options
+)
+
+# شريط تمرير المدى الزمني التنبؤي (24 أو 48 ساعة)
+forecast_hours = st.sidebar.slider(
+    "المدى الزمني التنبؤي (بالساعات القادمة):",
+    min_value=1,
+    max_value=48,
+    value=48,
+    step=1
+)
+
+filtered_df = df.copy()
+if "borough" in filtered_df.columns and selected_boroughs:
+    filtered_df = filtered_df[filtered_df["borough"].isin(selected_boroughs)]
+if "status" in filtered_df.columns and selected_status:
+    filtered_df = filtered_df[filtered_df["status"].isin(selected_status)]
+if "forecast_hours" in filtered_df.columns:
+    filtered_df = filtered_df[filtered_df["forecast_hours"] <= forecast_hours]
+
+# ---------------------------------------------------------
+# ---------------------------------------------------------
+st.title("🚦 لوحة تحكم التنبؤ بإغلاقات شوارع نيويورك")
+st.markdown("عرض تفاعلي للشوارع المهددة بالإغلاق أو التحذير نتيجة الظروف الجوية والعواصف.")
+
+closed_count = len(filtered_df[filtered_df["status"] == "CLOSED"]) if "status" in filtered_df.columns else 0
+caution_count = len(filtered_df[filtered_df["status"] == "CAUTION"]) if "status" in filtered_df.columns else 0
+
+if "reason" in filtered_df.columns and not filtered_df.empty:
+    top_storm = filtered_df["reason"].mode()[0]
+else:
+    top_storm = "لا توجد بيانات"
+
+col1, col2, col3 = st.columns(3)
+col1.metric("🔴 إجمالي الشوارع المغلقة (CLOSED)", closed_count)
+col2.metric("🟠 إجمالي الشوارع تحت التحذير (CAUTION)", caution_count)
+col3.metric("🌧️ نوع العاصفة المتوقعة (الأبرز)", top_storm)
+
+st.divider()
+
+# ---------------------------------------------------------
+# ---------------------------------------------------------
+st.subheader("🗺️ خريطة الشوارع المهددة في نيويورك")
+
+nyc_map = folium.Map(location=[40.7128, -74.0060], zoom_start=11, tiles="CartoDB positron")
+
+for _, row in filtered_df.iterrows():
+    geom_type, coords = parse_geom(row.get("the_geom", ""))
+    if not coords:
+        continue
+
+    street_name = row.get("street_name", "Unknown Street")
+    status = str(row.get("status", "CAUTION")).upper()
+    reason = row.get("reason", "Unknown")
+
+    # تحديد اللون حسب الحالة
+    color = "red" if status == "CLOSED" else "orange"
+
+    # محتوى النافذة المنبثقة (Popup)
+    popup_html = f"""
+    <div style="font-family: Arial; min-width: 160px;">
+        <b>الشارع:</b> {street_name}<br>
+        <b>الحالة:</b> <span style="color:{color}; font-weight:bold;">{status}</span><br>
+        <b>السبب المتوقع:</b> {reason}
+    </div>
+    """
+    popup = folium.Popup(popup_html, max_width=250)
+
+    if geom_type == "Point":
+        folium.CircleMarker(
+            location=coords,
+            radius=8,
+            color=color,
+            fill=True,
+            fill_color=color,
+            fill_opacity=0.8,
+            popup=popup,
+            tooltip=f"{street_name} ({status})"
+        ).add_to(nyc_map)
+    elif geom_type == "LineString":
+        folium.PolyLine(
+            locations=coords,
+            color=color,
+            weight=5,
+            opacity=0.85,
+            popup=popup,
+            tooltip=f"{street_name} ({status})"
+        ).add_to(nyc_map)
+
+st_folium(nyc_map, width="100%", height=500, returned_objects=[])
+
+st.divider()
+
+# ---------------------------------------------------------
+# ---------------------------------------------------------
+st.subheader("📋 قائمة الشوارع المهددة")
+
+search_query = st.text_input("🔎 ابحث عن اسم شارع أو سبب خطر:", "")
+display_df = filtered_df.copy()
+
+if search_query:
+    mask = display_df.astype(str).apply(
+        lambda col: col.str.contains(search_query, case=False, na=False)
+    ).any(axis=1)
+    display_df = display_df[mask]
+
+st.dataframe(display_df, use_container_width=True, hide_index=True)
+streamlit run app.py
